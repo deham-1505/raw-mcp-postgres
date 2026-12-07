@@ -1,0 +1,35 @@
+# Copy to rawmcp.toml (which git ignores) and replace each token_sha256 with a real one:
+#
+#   rawmcp new-token
+#
+# That prints a token (give it to the client, as RAWMCP_TOKEN) and its hash (put it here).
+# The hashes below are placeholders and are rejected on purpose.
+#
+# Scopes:
+#   tool:<name>              may call this tool              tool:*  = every tool
+#   table:<schema>.<table>   may read the matching tables    table:public.*, table:*.*
+# Anything not granted is denied.
+#
+# db_user is the Postgres role this principal's queries run as (see examples/roles.sql).
+# Give each principal a role whose GRANTs match its table scopes.
+
+# Can explore and query the shop data, never HR.
+[[principals]]
+name = "analyst"
+token_sha256 = "REPLACE_ME"
+db_user = "rawmcp_analyst"
+scopes = ["tool:*", "table:public.*"]
+
+# Can see which tables exist and their structure, but can't read any rows.
+[[principals]]
+name = "explorer"
+token_sha256 = "REPLACE_ME_TOO"
+db_user = "rawmcp_analyst"
+scopes = ["tool:list_tables", "tool:describe_table", "table:public.*"]
+
+# Can read everything, still read-only.
+[[principals]]
+name = "admin"
+token_sha256 = "REPLACE_ME_AS_WELL"
+db_user = "rawmcp_admin"
+scopes = ["tool:*", "table:*.*"]

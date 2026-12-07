@@ -7,6 +7,11 @@ Typical flow for a model answering "who are our best customers?":
   query              -> writes the JOIN
 
 Tool descriptions are prompts: the model reads them to decide what to call and how.
+
+Every tool respects the caller's table scopes:
+  list_tables     only shows tables the caller may read
+  describe_table  treats a forbidden table exactly like a missing one
+  query           asks the planner which tables the SQL reads, and refuses if any is out of scope
 """
 from __future__ import annotations
 
@@ -15,7 +20,8 @@ from typing import Any, Callable
 
 import psycopg
 
-from .db import Database, describe_pg_error
+from .auth import Principal
+from .db import EXPLAIN_PREFIX, Database, describe_pg_error
 from .tools import Tool, ToolError
 
 DEFAULT_ROWS = 100
@@ -92,15 +98,19 @@ def _records(result) -> list[dict[str, Any]]:
     return [dict(zip(result.columns, row)) for row in result.rows]
 
 
-def build_pg_tools(db: Database) -> list[Tool]:
+def build_pg_tools(db: Database, principal: Principal) -> list[Tool]:
     @_pg_errors
     def list_tables(args: dict[str, Any]) -> Any:
         with db.read_only() as s:
-            return _records(s.run(_LIST_TABLES_SQL, {"schema": args.get("schema")}, max_rows=MAX_ROWS))
+            tables = _records(s.run(_LIST_TABLES_SQL, {"schema": args.get("schema")}, max_rows=MAX_ROWS))
+        return [t for t in tables if principal.can_read_table(t["schema"], t["name"])]
 
     @_pg_errors
     def describe_table(args: dict[str, Any]) -> Any:
         schema, table = args.get("schema", "public"), args["table"]
+        if not principal.can_read_table(schema, table):
+            # Same message as a missing table, so callers can't probe for what exists.
+            raise ToolError(f"Table {schema}.{table} not found. Use list_tables to see what exists.")
         with db.read_only() as s:
             oid = s.run(_RESOLVE_TABLE_SQL, (schema, table)).rows[0][0]
             if oid is None:
@@ -119,11 +129,31 @@ def build_pg_tools(db: Database) -> list[Tool]:
         if not 1 <= max_rows <= MAX_ROWS:
             raise ToolError(f"max_rows must be between 1 and {MAX_ROWS}")
         with db.read_only() as s:
+            if not principal.reads_all_tables:
+                _check_table_scopes(s, args["sql"])
             result = s.run(args["sql"], max_rows=max_rows)
         out = result.to_dict()
         if result.truncated:
             out["note"] = f"Only the first {max_rows} rows are shown. Add a LIMIT or aggregate instead."
         return out
+
+    def _check_table_scopes(session, sql: str) -> None:
+        try:
+            tables = session.tables_read_by(sql)
+        except psycopg.Error as exc:
+            message = describe_pg_error(exc, position_offset=len(EXPLAIN_PREFIX))
+            if isinstance(exc, psycopg.errors.SyntaxError):
+                message += (
+                    "\nWith this token, only statements Postgres can EXPLAIN (SELECT, WITH, VALUES, "
+                    "TABLE) are allowed, because their tables must be checked first."
+                )
+            raise ToolError(message) from exc
+        denied = sorted(f"{sch}.{tbl}" for sch, tbl in tables if not principal.can_read_table(sch, tbl))
+        if denied:
+            raise ToolError(
+                f"Permission denied: this token can't read {', '.join(denied)}. "
+                "Use list_tables to see what you can read."
+            )
 
     return [
         Tool(

@@ -3,15 +3,11 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import unittest
-from pathlib import Path
 
 from rawmcp.server import SUPPORTED_PROTOCOL_VERSIONS, McpServer
 from rawmcp.tools import Tool
-
-ROOT = Path(__file__).resolve().parent.parent
+from tests.helpers import run_server, write_config
 
 
 def build_server() -> McpServer:
@@ -139,20 +135,16 @@ class ToolTests(unittest.TestCase):
 
 class StdioTests(unittest.TestCase):
     def test_full_session_over_a_real_pipe(self):
-        lines = [
-            init_msg(),
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        ]
-        proc = subprocess.run(
-            [sys.executable, "-m", "rawmcp"],
-            input="".join(json.dumps(m) + "\n" for m in lines),
-            capture_output=True,
-            text=True,
-            cwd=ROOT,
-            # The server connects lazily, so listing tools works without a reachable database.
-            env={**os.environ, "DATABASE_URL": "postgresql://nobody@127.0.0.1:1/none"},
-            timeout=10,
+        config, tokens = write_config({"admin": {"scopes": ["tool:*", "table:*.*"]}})
+        self.addCleanup(os.unlink, config)
+        proc = run_server(
+            [
+                init_msg(),
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            ],
+            RAWMCP_CONFIG=config,
+            RAWMCP_TOKEN=tokens["admin"],
         )
         out = proc.stdout.splitlines()
         self.assertEqual(len(out), 2, "notification must not produce output")

@@ -13,6 +13,7 @@ import unittest
 
 import psycopg
 
+from rawmcp.auth import Principal
 from rawmcp.db import Database
 from rawmcp.pg_tools import build_pg_tools
 from rawmcp.server import McpServer
@@ -33,7 +34,10 @@ class PostgresToolTests(unittest.TestCase):
     def setUp(self):
         self.db = Database(DSN, statement_timeout_ms=500)
         self.addCleanup(self.db.close)
-        self.server = McpServer("test", "0", build_pg_tools(self.db))
+        # Full access, connecting as the superuser in DSN: these tests are about the
+        # tools and the read-only layers. Scoped access is tested in test_scopes.py.
+        admin = Principal("admin", frozenset({"tool:*", "table:*.*"}))
+        self.server = McpServer("test", "0", build_pg_tools(self.db, admin))
         self._id = 0
         self.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t"}})
 

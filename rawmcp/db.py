@@ -8,8 +8,9 @@ Each tool call runs inside its own transaction, set up like this:
   <statement, as a prepared statement> 3. "SELECT 1; DROP TABLE x" is rejected: one statement only
   ROLLBACK                             4. always; nothing a call does is ever committed
 
-No single rule is trusted alone. Step 3 adds a fifth layer: a database role
-that only has SELECT grants in the first place.
+No single rule is trusted alone. Scoped auth (auth.py) adds two more: a scope
+check using the planner (tables_read_by), and a per-principal Postgres role
+that only has SELECT grants on what it may read.
 """
 from __future__ import annotations
 
@@ -22,6 +23,10 @@ from typing import Any
 import psycopg
 
 log = logging.getLogger(__name__)
+
+# Prepended to the model's SQL for the scope check. Error positions Postgres reports
+# for that statement are shifted by its length.
+EXPLAIN_PREFIX = "EXPLAIN (VERBOSE, FORMAT JSON) "
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,31 @@ class ReadSession:
         fetched = self._cur.fetchmany(max_rows + 1)
         rows = [[_jsonable(v) for v in row] for row in fetched[:max_rows]]
         return QueryResult(columns, rows, len(fetched) > max_rows, self._cur.statusmessage or "")
+
+    def tables_read_by(self, query: str) -> set[tuple[str, str]]:
+        """Every (schema, table) a statement reads, according to Postgres's own planner.
+
+        EXPLAIN plans the statement without running it. Postgres has already resolved
+        everything a hand-written SQL parser would get wrong: quoted names, search_path,
+        CTEs, subqueries, and views (which the planner expands to their base tables).
+
+        What it can't see is SQL hidden inside a function call, such as
+        query_to_xml('select * from hr.employees', ...). That is why each principal
+        also runs as its own Postgres role: the GRANTs catch what this check misses.
+
+        Only statements EXPLAIN accepts (SELECT, WITH, VALUES, TABLE...) pass. SHOW or
+        EXPLAIN itself raise a syntax error, so they fail closed.
+        """
+        self._cur.execute(EXPLAIN_PREFIX + query, prepare=True)
+        plan = self._cur.fetchone()[0]  # type: ignore[index]  # psycopg decodes the JSON
+        found: set[tuple[str, str]] = set()
+        stack = [plan[0]["Plan"]]
+        while stack:  # walk the plan tree: each node lists its children under "Plans"
+            node = stack.pop()
+            if "Relation Name" in node:
+                found.add((node["Schema"], node["Relation Name"]))
+            stack.extend(node.get("Plans", []))
+        return found
 
 
 class Database:
@@ -113,14 +143,20 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def describe_pg_error(exc: psycopg.Error) -> str:
-    """Turn a driver exception into a message written for the model to act on."""
+def describe_pg_error(exc: psycopg.Error, *, position_offset: int = 0) -> str:
+    """Turn a driver exception into a message written for the model to act on.
+
+    position_offset: characters we prepended to the model's SQL, so the reported
+    position points into the SQL the model actually wrote.
+    """
     diag = exc.diag
     if diag.message_primary is None:  # connection-level failures carry no diagnostics
         return f"Database error: {str(exc).strip()}"
     parts = [f"{diag.severity or 'ERROR'} {diag.sqlstate}: {diag.message_primary}"]
     if diag.statement_position:
-        parts.append(f"at character {diag.statement_position}")
+        position = int(diag.statement_position) - position_offset
+        if position > 0:
+            parts.append(f"at character {position}")
     if diag.message_detail:
         parts.append(f"Detail: {diag.message_detail}")
     if diag.message_hint:

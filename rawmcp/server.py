@@ -12,6 +12,7 @@ reply (or None). stdio, HTTP, or a unit test can all drive it the same way.
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable
 
@@ -24,9 +25,12 @@ from .jsonrpc import (
     JsonRpcError,
     Message,
 )
+from .auth import Principal
 from .tools import Tool, ToolError, text_result
 
 log = logging.getLogger(__name__)
+# A separate logger, so audit records can be routed or kept apart from debug noise.
+audit = logging.getLogger("rawmcp.audit")
 
 # Newest first. If the client asks for one of these we agree to it. Otherwise we answer
 # with our newest, and the client decides whether it can work with that or disconnect.
@@ -36,11 +40,22 @@ Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 class McpServer:
-    def __init__(self, name: str, version: str, tools: list[Tool], instructions: str | None = None):
+    def __init__(
+        self,
+        name: str,
+        version: str,
+        tools: list[Tool],
+        instructions: str | None = None,
+        principal: Principal | None = None,
+        on_close: Callable[[], None] | None = None,
+    ):
         self.name = name
         self.version = version
         self.instructions = instructions
         self._tools = {tool.name: tool for tool in tools}
+        # Who this session belongs to. None means no auth layer (used by protocol tests).
+        self.principal = principal
+        self._on_close = on_close  # releases what the session holds, e.g. its DB connection
 
         # Session state
         self.protocol_version: str | None = None  # set by initialize
@@ -53,6 +68,10 @@ class McpServer:
             "tools/list": self._tools_list,
             "tools/call": self._tools_call,
         }
+
+    def close(self) -> None:
+        if self._on_close is not None:
+            self._on_close()
 
     # -- entry point ---------------------------------------------------------
 
@@ -132,15 +151,23 @@ class McpServer:
 
     # -- tools ---------------------------------------------------------------
 
+    def _allowed(self, tool: Tool) -> bool:
+        return self.principal is None or self.principal.can_use_tool(tool.name)
+
     def _tools_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        # Only list tools this caller may use. The model never learns the others exist.
         # The spec allows paginating this with a cursor. With a handful of tools we
         # return them all and omit nextCursor, which tells the client "that's everything".
-        return {"tools": [tool.describe() for tool in self._tools.values()]}
+        return {"tools": [tool.describe() for tool in self._tools.values() if self._allowed(tool)]}
 
     def _tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         tool = self._tools.get(name) if isinstance(name, str) else None
-        if tool is None:
+        who = self.principal.name if self.principal else "-"
+        if tool is None or not self._allowed(tool):
+            # A tool you may not use looks exactly like a tool that doesn't exist.
+            if tool is not None:
+                audit.warning("DENIED principal=%s tool=%s", who, name)
             raise JsonRpcError(INVALID_PARAMS, f"Unknown tool: {name}")
 
         arguments = params.get("arguments", {})
@@ -148,6 +175,14 @@ class McpServer:
             raise JsonRpcError(INVALID_PARAMS, "arguments must be an object")
 
         try:
-            return tool.call(arguments)
+            result = tool.call(arguments)
         except ToolError as exc:
-            return text_result(str(exc), is_error=True)
+            result = text_result(str(exc), is_error=True)
+        audit.info(
+            "principal=%s tool=%s ok=%s args=%s",
+            who,
+            name,
+            not result["isError"],
+            json.dumps(arguments)[:500],
+        )
+        return result
