@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: rawmcp_demo
+          # CI only: lets the test roles (rawmcp_analyst, rawmcp_admin) log in without passwords.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      RAWMCP_TEST_DSN: host=localhost user=postgres dbname=rawmcp_demo
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: pip install -e .
+
+      - name: Load demo data and roles
+        run: ./examples/setup_demo.sh rawmcp_demo
+
+      - name: Run tests
+        shell: bash  # bash with pipefail, so a test failure isn't hidden by tee
+        run: python -m unittest -v 2>&1 | tee test-output.txt
+
+      - name: Fail if any database test was skipped
+        # Database tests skip themselves when Postgres is unreachable. That's handy on a
+        # laptop, but in CI a skip means something is misconfigured and not tested.
+        run: |
+          if grep -q "skipped" test-output.txt; then
+            echo "::error::Some tests were skipped. Is the database set up?"
+            exit 1
+          fi
