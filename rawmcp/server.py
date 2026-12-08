@@ -84,6 +84,11 @@ class McpServer:
 
         if msg is None:
             return None
+        return self.handle_message(msg)
+
+    def handle_message(self, msg: Message) -> dict[str, Any] | None:
+        """Like handle(), for a message the transport has already parsed. The HTTP
+        transport parses first, because it needs the method to pick a session."""
         if msg.is_notification:
             self._on_notification(msg)
             return None
